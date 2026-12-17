@@ -52,6 +52,14 @@ e.g. from the rtl-sdr udev rules) and gets the key as systemd credential `key`;
 outside systemd use `--key-file`. The key is never logged. Stop the service
 before using the stick for anything else.
 
+## CPU time
+
+rtl_wmbus demodulates all 1.6 million samples per second and by default runs the
+T1/C1 and the S1 chain side by side. For a T1 meter, `--rtl-wmbus-args=-pS`
+switches the S1 chain off, and `-a` uses a faster, less exact atan for the FM
+demodulator. Measured over 5 minutes each with the meter above (one telegram every
+5 s): default 26.6 % of one core, `-pS` 16.3 %, `-apS` 12.8 %, no telegrams lost.
+
 ## Tests
 
 `python3 -m unittest discover -s tests` decodes synthetic encrypted telegrams

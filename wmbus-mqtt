@@ -12,6 +12,7 @@ import argparse
 import json
 import logging
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -231,6 +232,9 @@ def main():
     ap.add_argument("--gain", default="49.6")
     ap.add_argument("--rtl-sdr", default="rtl_sdr")
     ap.add_argument("--rtl-wmbus", default="/usr/local/bin/rtl_wmbus")
+    ap.add_argument("--rtl-wmbus-args", default="",
+                    help='more options for rtl_wmbus, e.g. "-p S" (do not decode S1 mode: '
+                         'saves CPU time when the meter sends T1/C1)')
     ap.add_argument("--stall", type=int, default=300,
                     help="exit (and get restarted) when no valid telegram arrived for this many seconds")
     ap.add_argument("--expire-after", type=int, default=120)
@@ -245,7 +249,8 @@ def main():
 
     sdr = subprocess.Popen([args.rtl_sdr, "-f", args.frequency, "-s", "1600000", "-g", args.gain, "-"],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    dec = subprocess.Popen([args.rtl_wmbus, "-f"], stdin=sdr.stdout, stdout=subprocess.PIPE,
+    dec = subprocess.Popen([args.rtl_wmbus, "-f"] + shlex.split(args.rtl_wmbus_args), stdin=sdr.stdout,
+                           stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, text=True)
     sdr.stdout.close()
 

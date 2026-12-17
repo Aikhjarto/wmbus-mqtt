@@ -1,2 +1,3 @@
 # /etc/wmbus-mqtt/options, read by wmbus-mqtt.service
-WMBUS_MQTT_OPTS="--meter 12345678 --broker mqtt.example.lan"
+# --rtl-wmbus-args=-apS: no S1 decoding and a faster atan (less CPU time, see README)
+WMBUS_MQTT_OPTS="--meter 12345678 --broker mqtt.example.lan --rtl-wmbus-args=-apS"
