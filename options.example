@@ -1,0 +1,2 @@
+# /etc/wmbus-mqtt/options, read by wmbus-mqtt.service
+WMBUS_MQTT_OPTS="--meter 12345678 --broker mqtt.example.lan"

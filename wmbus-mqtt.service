@@ -1,0 +1,30 @@
+[Unit]
+Description=Smart meter (wireless M-Bus via RTL-SDR) to MQTT
+Documentation=https://github.com/Aikhjarto/wmbus-mqtt
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# WMBUS_MQTT_OPTS="--meter <8 hex digits> --broker <host>", see wmbus-mqtt --help
+EnvironmentFile=/etc/wmbus-mqtt/options
+ExecStart=/usr/local/sbin/wmbus-mqtt $WMBUS_MQTT_OPTS
+# the AES key, readable by root only; passed to the service as credential "key"
+LoadCredential=key:/etc/wmbus-mqtt/key
+Restart=always
+RestartSec=15s
+DynamicUser=yes
+# /dev/bus/usb/... of the RTL stick is group rtlsdr (rtl-sdr-udev)
+SupplementaryGroups=rtlsdr
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target

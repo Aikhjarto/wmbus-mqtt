@@ -1,0 +1,318 @@
+#!/usr/bin/python3
+"""Receive a wireless M-Bus meter (mode T1, 868.95 MHz) with an RTL-SDR stick,
+decrypt its telegrams (security mode 5, AES-128-CBC) and publish the values to MQTT,
+including Home Assistant MQTT discovery.
+
+Pipeline: rtl_sdr | rtl_wmbus -> this script -> MQTT.
+
+The AES key is read from the systemd credential "key" ($CREDENTIALS_DIRECTORY/key) or
+from --key-file, as 32 hex characters. It is never logged.
+"""
+import argparse
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+import paho.mqtt.client as mqtt
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+log = logging.getLogger("wmbus-mqtt")
+
+# DIF data field -> (length, kind)
+DATA_FIELD = {0x0: (0, "none"), 0x1: (1, "int"), 0x2: (2, "int"), 0x3: (3, "int"),
+              0x4: (4, "int"), 0x5: (4, "real"), 0x6: (6, "int"), 0x7: (8, "int"),
+              0x9: (1, "bcd"), 0xA: (2, "bcd"), 0xB: (3, "bcd"), 0xC: (4, "bcd"),
+              0xE: (6, "bcd")}
+
+
+def bcd(b):
+    v = 0
+    for x in reversed(b):
+        v = v * 100 + (x >> 4) * 10 + (x & 0x0F)
+    return v
+
+
+def type_i_datetime(b):
+    """EN 13757-3 date/time type I (6 bytes) -> 'YYYY-MM-DD HH:MM:SS'."""
+    sec, mi, hour, day, mon = b[0] & 0x3F, b[1] & 0x3F, b[2] & 0x1F, b[3] & 0x1F, b[4] & 0x0F
+    year = 2000 + (((b[3] & 0xE0) >> 5) | ((b[4] & 0xF0) >> 1))
+    return f"{year:04d}-{mon:02d}-{day:02d} {hour:02d}:{mi:02d}:{sec:02d}"
+
+
+def parse_records(p):
+    """Parse the decrypted application data (after 2F2F). Returns a dict of values."""
+    out = {}
+    i = 0
+    while i < len(p):
+        dif = p[i]
+        i += 1
+        if dif == 0x2F:          # idle filler
+            continue
+        if dif in (0x0F, 0x1F):  # manufacturer specific data follows
+            break
+        storage = (dif >> 6) & 1
+        tariff = 0
+        n = 0
+        ext = dif & 0x80
+        while ext:
+            dife = p[i]
+            i += 1
+            storage |= (dife & 0x0F) << (1 + 4 * n)
+            tariff |= ((dife >> 4) & 0x03) << (2 * n)
+            ext = dife & 0x80
+            n += 1
+        vif = p[i]
+        i += 1
+        vifes = []
+        last = vif
+        while last & 0x80:
+            last = p[i]
+            i += 1
+            vifes.append(last & 0x7F)
+        length, kind = DATA_FIELD.get(dif & 0x0F, (None, None))
+        if length is None:
+            log.debug("unsupported DIF %02x, stop parsing", dif)
+            break
+        raw = p[i:i + length]
+        i += length
+        if storage or tariff:
+            continue
+        v = vif & 0x7F
+        if v == 0x6D and length == 6:
+            out["meter_time"] = type_i_datetime(raw)
+            continue
+        if kind == "bcd":
+            num = bcd(raw)
+        elif kind == "int":
+            num = int.from_bytes(raw, "little", signed=True)
+        else:
+            continue
+        backward = 0x3C in vifes
+        if v == 0x78:
+            out["serial"] = f"{num:08d}" if kind == "bcd" else str(num)
+        elif v <= 0x07:      # energy, Wh * 10^(n-3)
+            out["energy_export" if backward else "energy_import"] = num * 10 ** (v - 3) / 1000.0
+        elif 0x28 <= v <= 0x2F:  # power, W * 10^(n-3)
+            out["power_export" if backward else "power_import"] = num * 10 ** (v - 0x28 - 3)
+    return out
+
+
+SENSORS = [
+    # key, name, unit, device_class, state_class, extra
+    ("energy_import", "Energie Bezug", "kWh", "energy", "total_increasing", {"suggested_display_precision": 3}),
+    ("energy_export", "Energie Einspeisung", "kWh", "energy", "total_increasing", {"suggested_display_precision": 3}),
+    ("power_import", "Leistung Bezug", "W", "power", "measurement", {}),
+    ("power_export", "Leistung Einspeisung", "W", "power", "measurement", {}),
+    ("power_net", "Leistung Netz", "W", "power", "measurement", {}),
+    ("rssi", "Funk RSSI", None, None, "measurement", {"entity_category": "diagnostic"}),
+    ("meter_time", "Zählerzeit", None, None, None, {"entity_category": "diagnostic"}),
+    ("access_number", "Telegrammzähler", None, None, None, {"entity_category": "diagnostic"}),
+]
+
+
+class Publisher:
+    def __init__(self, args):
+        self.args = args
+        self.base = f"{args.topic_prefix}/{args.meter}"
+        self.avail = f"{self.base}/status"
+        self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                             client_id=f"wmbus-mqtt-{socket.gethostname()}-{args.meter}")
+        self.c.will_set(self.avail, "offline", retain=True)
+        self.c.on_connect = self.on_connect
+        self.c.reconnect_delay_set(1, 60)
+        self.c.connect_async(args.broker, args.port, keepalive=60)
+        self.c.loop_start()
+        self.serial = None
+
+    def on_connect(self, client, userdata, flags, reason, props):
+        if reason.is_failure:
+            log.warning("MQTT connect failed: %s", reason)
+            return
+        log.info("connected to MQTT broker %s", self.args.broker)
+        self.discovery()
+        client.publish(self.avail, "online", retain=True)
+
+    def discovery(self):
+        if not self.args.discovery:
+            return
+        uid = f"wmbus_{self.args.meter}"
+        dev = {"identifiers": [uid], "name": self.args.name,
+               "manufacturer": "Networked Energy Services", "model": "wM-Bus meter",
+               "via_device": socket.gethostname()}
+        if self.serial:
+            dev["serial_number"] = self.serial
+        for key, name, unit, dclass, sclass, extra in SENSORS:
+            cfg = {"name": name, "unique_id": f"{uid}_{key}", "object_id": f"smartmeter_{key}",
+                   "state_topic": f"{self.base}/state",
+                   "value_template": "{{ value_json.%s }}" % key,
+                   "availability_topic": self.avail, "expire_after": self.args.expire_after,
+                   "device": dev}
+            if unit:
+                cfg["unit_of_measurement"] = unit
+            if dclass:
+                cfg["device_class"] = dclass
+            if sclass:
+                cfg["state_class"] = sclass
+            cfg.update(extra)
+            self.c.publish(f"{self.args.discovery_prefix}/sensor/{uid}/{key}/config",
+                           json.dumps(cfg, ensure_ascii=False), retain=True)
+
+    def state(self, values):
+        if values.get("serial") and values["serial"] != self.serial:
+            self.serial = values["serial"]
+            self.discovery()
+        self.c.publish(f"{self.base}/state", json.dumps(values, ensure_ascii=False))
+
+    def close(self):
+        self.c.publish(self.avail, "offline", retain=True).wait_for_publish(5)
+        self.c.loop_stop()
+        self.c.disconnect()
+
+
+def load_key(args):
+    path = args.key_file
+    if not path:
+        cd = os.environ.get("CREDENTIALS_DIRECTORY")
+        if not cd:
+            sys.exit("no key: use --key-file or a systemd credential named 'key'")
+        path = os.path.join(cd, "key")
+    k = bytes.fromhex(open(path).read().strip())
+    if len(k) != 16:
+        sys.exit("key must be 16 bytes (32 hex characters)")
+    return k
+
+
+def decode(t, key, meter):
+    """Decode one rtl_wmbus packet (bytes, starting at L, without CRCs).
+    Returns (status, values)."""
+    if len(t) < 15:
+        return "short", None
+    ident = t[4:8][::-1].hex()
+    if ident != meter:
+        return "foreign", None
+    if t[10] != 0x7A:
+        return f"ci {t[10]:#04x}", None
+    acc = t[11]
+    cw = int.from_bytes(t[13:15], "little")
+    mode, nblk = (cw >> 8) & 0x1F, (cw >> 4) & 0x0F
+    if mode != 5:
+        return f"mode {mode}", None
+    enc = t[15:15 + 16 * nblk]
+    if len(enc) != 16 * nblk:
+        return "short", None
+    iv = t[2:10] + bytes([acc]) * 8
+    d = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    plain = d.update(enc) + d.finalize()
+    if plain[:2] != b"\x2f\x2f":
+        return "badkey", None
+    values = parse_records(plain[2:] + t[15 + 16 * nblk:])
+    values["access_number"] = acc
+    if "power_import" in values or "power_export" in values:
+        values["power_net"] = values.get("power_import", 0) - values.get("power_export", 0)
+    return "ok", values
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--meter", required=True, help="meter address (8 hex digits as printed by rtl_wmbus)")
+    ap.add_argument("--broker", default="localhost")
+    ap.add_argument("--port", type=int, default=1883)
+    ap.add_argument("--topic-prefix", default="wmbus")
+    ap.add_argument("--discovery-prefix", default="homeassistant")
+    ap.add_argument("--no-discovery", dest="discovery", action="store_false")
+    ap.add_argument("--name", default="Smartmeter", help="Home Assistant device name")
+    ap.add_argument("--key-file")
+    ap.add_argument("--frequency", default="868.95M")
+    ap.add_argument("--gain", default="49.6")
+    ap.add_argument("--rtl-sdr", default="rtl_sdr")
+    ap.add_argument("--rtl-wmbus", default="/usr/local/bin/rtl_wmbus")
+    ap.add_argument("--stall", type=int, default=300,
+                    help="exit (and get restarted) when no valid telegram arrived for this many seconds")
+    ap.add_argument("--expire-after", type=int, default=120)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    args.meter = args.meter.lower()
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(levelname)s %(message)s")
+
+    key = load_key(args)
+    pub = Publisher(args)
+
+    sdr = subprocess.Popen([args.rtl_sdr, "-f", args.frequency, "-s", "1600000", "-g", args.gain, "-"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    dec = subprocess.Popen([args.rtl_wmbus, "-f"], stdin=sdr.stdout, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+    sdr.stdout.close()
+
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+
+    last_ok = time.monotonic()
+    last_acc = None
+    stats = {}
+    last_stats = time.monotonic()
+    rc = 0
+    try:
+        os.set_blocking(dec.stdout.fileno(), True)
+        import select
+        while True:
+            r, _, _ = select.select([dec.stdout], [], [], 10)
+            now = time.monotonic()
+            if r:
+                line = dec.stdout.readline()
+                if not line:
+                    log.error("rtl_wmbus ended (rtl_sdr %s, rtl_wmbus %s)", sdr.poll(), dec.poll())
+                    rc = 1
+                    break
+                f = line.strip().split(";")
+                if len(f) < 8 or not f[-1].startswith("0x"):
+                    continue
+                try:
+                    t = bytes.fromhex(f[-1][2:])
+                except ValueError:
+                    continue
+                status, values = decode(t, key, args.meter)
+                stats[status] = stats.get(status, 0) + 1
+                if status == "ok":
+                    if values["access_number"] == last_acc:
+                        continue      # the same telegram, found by a second decoder
+                    last_acc = values["access_number"]
+                    try:
+                        values["rssi"] = int(f[4])
+                    except ValueError:
+                        pass
+                    last_ok = now
+                    log.debug("telegram %s", values)
+                    pub.state(values)
+                elif status == "badkey":
+                    log.warning("telegram of meter %s could not be decrypted (wrong key?)", args.meter)
+            if now - last_ok > args.stall:
+                log.error("no valid telegram for %d s, exiting", args.stall)
+                rc = 1
+                break
+            if now - last_stats > 3600:
+                log.info("telegrams in the last hour: %s", stats)
+                stats, last_stats = {}, now
+    except KeyboardInterrupt:
+        log.info("stopping")
+    finally:
+        for p in (sdr, dec):
+            if p.poll() is None:
+                p.terminate()
+        for p in (sdr, dec):
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        pub.close()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
